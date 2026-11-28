@@ -151,7 +151,6 @@ function findHeaterAnomalies({ openEntries = [], history = [], rentals = [], now
 }
 
 const SYNC_STALE_MS = 2 * HOUR;
-const RUNTIME_STUCK_MS = 48 * HOUR;
 
 // Problems with the Ecobee measurement itself: the sync has stopped, or a
 // session could not be measured, so its charge is being held.
@@ -176,10 +175,9 @@ function findRuntimeDataIssues({ sync = null, sessions = [], now = new Date() } 
     } else if (status === "failed") {
       issues.push({ ...base, kind: "runtime_failed", dedupeKey: `${session.id}:runtime_failed`,
         message: `Ecobee has no readings for the ${when} thermostat session, so its charge is held. Check the times or use Verify Runtime.` });
-    } else if (status === "pending" && session.end_at && now - new Date(session.end_at) > RUNTIME_STUCK_MS) {
-      issues.push({ ...base, kind: "runtime_stuck", dedupeKey: `${session.id}:runtime_stuck`,
-        message: `The ${when} thermostat session has waited over 48 hours for Ecobee readings. Its charge is held.` });
     }
+    // A session still pending is not alerted on its own: sync settles it within a
+    // day of Ecobee data arriving, and a sync that cannot run is the stale alert above.
   }
   return issues;
 }
@@ -204,7 +202,7 @@ async function loadInputs(now) {
     rest(`rental_requests?select=event_name,event_type,event_date,event_start_time,event_end_time,rental_status&rental_status=eq.confirmed&event_date=in.(${yesterday},${today})`),
     rest("account_members?select=id&account_type=eq.Account%20Manager"),
     rest("thermostat_runtime_sync?select=last_success_at,last_error&id=eq.ecobee&limit=1").catch(() => []),
-    rest(`heater_use_entries?select=id,used_on,start_at,end_at,responsible_member_id,runtime_verification_status,runtime_verification_detail&runtime_verification_status=in.(partial,failed,pending)&end_at=gte.${encodeURIComponent(recent)}&limit=200`).catch(() => [])
+    rest(`heater_use_entries?select=id,used_on,start_at,end_at,responsible_member_id,runtime_verification_status,runtime_verification_detail&runtime_verification_status=in.(partial,failed)&end_at=gte.${encodeURIComponent(recent)}&limit=200`).catch(() => [])
   ]);
   return {
     openEntries: openEntries.map((row) => ({ ...row, member_name: row.responsible?.member_name || "" })),

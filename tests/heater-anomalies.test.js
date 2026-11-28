@@ -75,5 +75,6 @@ test("stalled Ecobee sync and unmeasurable sessions raise alerts", () => {
     { id: "w", runtime_verification_status: "pending", used_on: "2026-11-27", end_at: "2026-11-27T20:00:00Z" },
     { id: "s", runtime_verification_status: "pending", used_on: "2026-11-25", end_at: "2026-11-25T20:00:00Z" }
   ];
-  assert.deepEqual(findRuntimeDataIssues({ sessions, now }).map((i) => i.kind), ["runtime_partial", "runtime_failed", "runtime_stuck"]);
+  // Pending sessions (even ones queued days after they ended) never alert by themselves.
+  assert.deepEqual(findRuntimeDataIssues({ sessions, now }).map((i) => i.kind), ["runtime_partial", "runtime_failed"]);
 });
