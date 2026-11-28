@@ -216,3 +216,12 @@ test("Vercel invokes thermostat timer dispatch every minute", () => {
     cron.path === "/api/dispatch-thermostat-timers" && cron.schedule === "* * * * *"
   )));
 });
+
+test("timer stop values with fractional seconds are still read and fire on time", () => {
+  // Regression: 2026-11-22 SMS session saved "11:21:57.414903" and never shut off.
+  const entry = { start_at: "2026-11-22T19:06:57.414903Z", timer_stop: "11:21:57.414903" };
+  assert.equal(timerSchedule(entry).key, "2026-11-22T11:21");
+  assert.equal(timerSchedule(entry).durationMinutes, 15);
+  assert.equal(isTimerDue(entry, new Date("2026-11-22T19:20:59.000Z")), false);
+  assert.equal(isTimerDue(entry, new Date("2026-11-22T19:21:00.000Z")), true);
+});

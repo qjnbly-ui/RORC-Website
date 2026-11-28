@@ -35,7 +35,9 @@ function zonedParts(value, timeZone = FACILITY_TIME_ZONE) {
 }
 
 function parseTimerStop(value) {
-  const match = String(value || "").trim().match(/^(\d{1,2}):(\d{2})(?::\d{2})?$/);
+  // Postgres `time` values can carry fractional seconds (e.g. "11:21:57.414903"
+  // from SMS-started sessions). Rejecting them silently skipped the shutoff.
+  const match = String(value || "").trim().match(/^(\d{1,2}):(\d{2})(?::\d{2}(?:\.\d+)?)?$/);
   if (!match) return null;
   const hour = Number(match[1]);
   const minute = Number(match[2]);
@@ -116,6 +118,10 @@ async function dispatchDueTimers({
   executeOff = executeHeaterOff
 } = {}) {
   const entries = await loadOpenTimerEntries(fetcher);
+  const unreadable = entries.filter((entry) => !timerSchedule(entry));
+  for (const entry of unreadable) {
+    console.error(`Thermostat timer ${entry.id} has an unreadable stop time: ${JSON.stringify(entry.timer_stop)}`);
+  }
   const due = entries.filter((entry) => isTimerDue(entry, now));
   const results = [];
 
@@ -139,6 +145,7 @@ async function dispatchDueTimers({
 
   return {
     checkedCount: entries.length,
+    unreadableCount: unreadable.length,
     dueCount: due.length,
     completedCount: results.filter((result) => result.success).length,
     failedCount: results.filter((result) => !result.success).length,

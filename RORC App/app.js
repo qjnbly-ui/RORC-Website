@@ -5551,6 +5551,7 @@ function openMasterLogEditor(recordType, recordId, options = {}) {
           </label>
         `}
       </div>
+      ${!isTimesheet ? `<p class="master-log-subtitle">${escapeHtml(describeRuntimeVerification(record))}</p>` : ""}
       <p class="master-log-subtitle">Billing items: ${linkedBillingItems.length} · ${formatCurrency(linkedBillingTotal)}</p>
       <p id="masterLogEditorResult" class="member-edit-result"></p>
       <footer>
@@ -5589,11 +5590,16 @@ function openMasterLogEditor(recordType, recordId, options = {}) {
   const verifyRuntimeButton = overlay.querySelector(".master-log-verify-runtime");
 
   verifyRuntimeButton?.addEventListener("click", async () => {
-    const startAt = fromDatetimeLocalValue(String(overlay.querySelector("#masterLogHeaterStartAt")?.value || ""));
-    const endAt = fromDatetimeLocalValue(String(overlay.querySelector("#masterLogHeaterEndAt")?.value || ""));
-    const systemType = String(overlay.querySelector("#masterLogThermostatSystem")?.value || record.systemType || "heat");
-    if (!startAt || !endAt) {
-      setResult("Start At and End At are required before runtime verification.", "error");
+    const savedStart = toDatetimeLocalValue(record.startAt);
+    const savedEnd = toDatetimeLocalValue(record.endAt);
+    const editedStart = String(overlay.querySelector("#masterLogHeaterStartAt")?.value || "");
+    const editedEnd = String(overlay.querySelector("#masterLogHeaterEndAt")?.value || "");
+    if (!record.endAt) {
+      setResult("This session is still running. Verify it after it ends.", "error");
+      return;
+    }
+    if (editedStart !== savedStart || editedEnd !== savedEnd) {
+      setResult("Save the changed Start At / End At first, then verify the runtime.", "error");
       return;
     }
 
@@ -5601,51 +5607,31 @@ function openMasterLogEditor(recordType, recordId, options = {}) {
     saveButton.disabled = true;
     deleteButton.disabled = true;
     if (removeBillingButton) removeBillingButton.disabled = true;
-    setResult("Verifying runtime with Ecobee...");
+    setResult("Measuring from stored Ecobee readings...");
 
     try {
-      const runtime = await verifyThermostatRuntimeForRecord({
-        systemType,
-        startAt,
-        endAt
-      });
-      const projectedEndLocal = toDatetimeLocalValue(runtime.projectedEndAt);
-      if (projectedEndLocal) {
-        const endInput = overlay.querySelector("#masterLogHeaterEndAt");
-        if (endInput) endInput.value = projectedEndLocal;
+      // The server records measured minutes beside the session; start/end are not changed.
+      const runtime = await verifyThermostatRuntimeForRecord({ heaterUseEntryId: recordId });
+      await refreshHeaterResources({ rerender: false });
+      refreshAfterRecordMutation();
+      if (runtime?.queued) {
+        setResult(runtime.message, "default");
+        return;
       }
-      const existingNote = String(overlay.querySelector("#masterLogHeaterNote")?.value || "").trim();
-      const verifyNote = `[Runtime Verified ${formatShortDateTime(runtime.fetchedAt)}] ${runtime.systemType.toUpperCase()} runtime ${runtime.verifiedRuntimeMinutes} min (${runtime.rowsMatched} rows, source: ${runtime.source}).`;
-      const nextNote = existingNote ? `${existingNote}\n${verifyNote}` : verifyNote;
-      const noteField = overlay.querySelector("#masterLogHeaterNote");
-      if (noteField) noteField.value = nextNote;
-
-      const client = await createSupabaseClient();
-      if (!client) throw new Error("App data is not available.");
-
       const billingLocked = linkedBillingItems.some((item) => (
         item.paymentRecordedAt
         || item.postedToStripeAt
         || item.stripeInvoiceId
       ));
-      const payload = {
-        system_type: systemType,
-        turn_heater_on: String(overlay.querySelector("#masterLogHeaterState")?.value || "On"),
-        target_temperature_f: Number(overlay.querySelector("#masterLogTargetTemp")?.value || 0) || null,
-        start_at: startAt,
-        end_at: runtime.projectedEndAt,
-        note: nextNote
-      };
-      const { error } = await client.from("heater_use_entries").update(payload).eq("id", recordId);
-      if (error) throw error;
-
-      await refreshHeaterResources({ rerender: false });
-      refreshAfterRecordMutation();
+      const measured = formatMeasuredRuntime(runtime.verifiedRuntimeMinutes);
+      const gaps = runtime.missingRows
+        ? ` Ecobee is missing ${runtime.missingRows} of ${runtime.expectedRows} five-minute readings, so the true time may be higher.`
+        : "";
       setResult(
         billingLocked
-          ? `Runtime verified and saved: ${runtime.verifiedRuntimeMinutes} min. Billing was not recalculated because it is already paid or invoiced.`
-          : `Runtime verified and saved: ${runtime.verifiedRuntimeMinutes} min. Open billing recalculated from the verified runtime.`,
-        "success"
+          ? `Ecobee measured ${measured} of ${runtime.systemType === "ac" ? "cooling" : "heating"}.${gaps} Billing was not changed because it is already paid or invoiced.`
+          : `Ecobee measured ${measured} of ${runtime.systemType === "ac" ? "cooling" : "heating"}.${gaps} Open billing now uses the measured time.`,
+        runtime.missingRows ? "default" : "success"
       );
     } catch (error) {
       setResult(error.message || "Could not verify runtime.", "error");
@@ -7078,7 +7064,26 @@ async function cancelThermostatStart(heaterUseEntryId, systemType) {
   });
 }
 
-async function verifyThermostatRuntimeForRecord({ systemType, startAt, endAt }) {
+function formatMeasuredRuntime(minutes) {
+  const total = Math.max(0, Math.round(Number(minutes || 0)));
+  const hours = Math.floor(total / 60);
+  const rest = total % 60;
+  return hours ? `${hours}h ${rest}m` : `${rest}m`;
+}
+
+function describeRuntimeVerification(record) {
+  const status = record?.runtimeVerificationStatus;
+  const measured = record?.measuredRuntimeMinutes;
+  const missing = Number(record?.runtimeVerificationDetail?.missingRows || 0);
+  if (!record?.endAt) return "Ecobee runtime: measured after the session ends.";
+  if (status === "legacy") return "Ecobee runtime: not measured (billed on session time before measured billing).";
+  if (status === "failed") return "Ecobee runtime: Ecobee had no report for this window. Billing is held; use Verify Runtime or edit the times.";
+  if (!status || status === "pending") return "Ecobee runtime: waiting for Ecobee readings past the session end (synced every 15 minutes). Billing is held until then.";
+  const label = status === "manual" ? "reviewed" : status === "partial" ? "readings missing, review needed" : "verified";
+  return `Ecobee runtime: ${formatMeasuredRuntime(measured)} measured (${label}${missing ? `, ${missing} readings missing` : ""}).`;
+}
+
+async function verifyThermostatRuntimeForRecord({ heaterUseEntryId }) {
   const token = currentAuthSession?.access_token || "";
   if (!token) {
     throw new Error("You must be signed in to verify runtime.");
@@ -7090,11 +7095,7 @@ async function verifyThermostatRuntimeForRecord({ systemType, startAt, endAt }) 
       "Content-Type": "application/json",
       Authorization: `Bearer ${token}`
     },
-    body: JSON.stringify({
-      systemType,
-      startAt,
-      endAt
-    })
+    body: JSON.stringify({ heaterUseEntryId })
   });
   const rawText = await response.text();
   const body = parseJsonSafely(rawText);
@@ -7103,7 +7104,7 @@ async function verifyThermostatRuntimeForRecord({ systemType, startAt, endAt }) 
     throw new Error(detail);
   }
 
-  return body.runtime || null;
+  return body.queued ? { queued: true, message: body.message } : (body.runtime || null);
 }
 
 function parseJsonSafely(value) {
@@ -13978,7 +13979,10 @@ async function loadHeaterResource() {
     startAt: row.start_at,
     endAt: row.end_at,
     paid: Boolean(row.paid),
-    note: row.note || ""
+    note: row.note || "",
+    measuredRuntimeMinutes: row.measured_runtime_minutes == null ? null : Number(row.measured_runtime_minutes),
+    runtimeVerificationStatus: row.runtime_verification_status || null,
+    runtimeVerificationDetail: row.runtime_verification_detail || null
   }));
   return heaterUseEntries;
 }
@@ -14627,7 +14631,10 @@ function applySupabaseData({
     startAt: row.start_at,
     endAt: row.end_at,
     paid: Boolean(row.paid),
-    note: row.note || ""
+    note: row.note || "",
+    measuredRuntimeMinutes: row.measured_runtime_minutes == null ? null : Number(row.measured_runtime_minutes),
+    runtimeVerificationStatus: row.runtime_verification_status || null,
+    runtimeVerificationDetail: row.runtime_verification_detail || null
   }));
 
   billingLineItems = billingRows.map(mapBillingLineItemRow);

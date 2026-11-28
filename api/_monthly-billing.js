@@ -26,6 +26,16 @@ function fingerprint(group) {
     issues: group.issues.slice().sort()
   })).digest('hex');
 }
+// Heater/AC charges are invoiced only on Ecobee-measured time (or a manager's review).
+// `undefined` status means the row predates measured billing data being loaded.
+function runtimeHold(heater) {
+  const status = heater.runtime_verification_status;
+  const label = `${heater.system_type === 'ac' ? 'AC' : 'Heater'} use on ${heater.used_on}`;
+  if (status === undefined || ['verified', 'manual', 'legacy'].includes(status)) return '';
+  if (status === 'partial') return `${label} is missing Ecobee readings (${Number(heater.runtime_verification_detail?.missingRows || 0)} gaps). Review it with Verify Runtime in Thermostat.`;
+  if (status === 'failed') return `Ecobee could not measure ${label.toLowerCase()}. Use Verify Runtime or correct the times in Thermostat.`;
+  return `${label} is waiting for Ecobee runtime verification.`;
+}
 function buildPreview(month, data) {
   if (!validMonth(month)) throw fail(400, 'Choose a valid billing month.');
   const members = new Map(data.members.map(row => [row.id, row]));
@@ -56,6 +66,7 @@ function buildPreview(month, data) {
     if (item.rental_request_id && !rental) group.issues.push('A rental charge is missing its source event.');
     if (rental && ['canceled', 'rejected'].includes(rental.rental_status) && status === 'ready') group.issues.push(`Review charge for canceled or rejected event: ${rental.event_name || rental.id}`);
     if (item.heater_use_entry_id && !heater) group.issues.push('A heater charge is missing its runtime record.');
+    if (heater && status === 'ready') { const hold = runtimeHold(heater); if (hold) group.issues.push(hold); }
     if (status === 'ready' && !Number.isSafeInteger(Number(item.amount_cents))) group.issues.push('A charge has an invalid amount.');
   }
   for (const rental of data.rentals) {
@@ -96,4 +107,4 @@ function buildPreview(month, data) {
   }).sort((a,b) => a.name.localeCompare(b.name));
   return { month, accounts, issues };
 }
-module.exports = { previousMonth, validMonth, dateKey, buildPreview, fail, paid, active };
+module.exports = { previousMonth, validMonth, dateKey, buildPreview, fail, paid, active, runtimeHold };

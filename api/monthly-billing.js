@@ -18,7 +18,7 @@ async function loadData() {
   const [members, billing, rentals, heaters, attendance, changes] = await Promise.all([
     all('account_members', 'id,account_id,member_name,email_address,is_billing_owner'),
     all('billing_line_items'), all('rental_requests'),
-    all('heater_use_entries', 'id,used_on,start_at,end_at,paid,responsible_member_id,system_type'),
+    all('heater_use_entries', 'id,used_on,start_at,end_at,paid,responsible_member_id,system_type,runtime_verification_status,runtime_verification_detail'),
     all('timesheet_entries', 'id,signed_in_at'),
     all('rental_change_requests', 'id,rental_request_id,status')
   ]);

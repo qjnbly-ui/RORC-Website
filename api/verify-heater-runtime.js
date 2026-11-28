@@ -1,186 +1,79 @@
-const { getEcobeeRuntimeReport } = require("./_ecobee-client");
+// Manager "Verify Runtime": measure a saved session from stored Ecobee readings
+// and record it as reviewed. It never calls Ecobee itself (Ecobee allows one
+// report per 15 minutes); a window with no stored readings is queued for the
+// next sync instead. The session's start/end are never changed.
+const { defaultRest, measureSession, verificationPatch } = require("./sync-thermostat-runtime");
+const { decideVerification, SETTLE_LIMIT_MS } = require("./_thermostat-runtime-report");
 
 const SUPABASE_URL = (process.env.SUPABASE_URL || "https://aedvuofiodtsgijcxyqx.supabase.co").replace(/\/+$/, "");
 const SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
-const ECOBEE_HEATER_THERMOSTAT_ID = process.env.ECOBEE_HEATER_THERMOSTAT_ID || process.env.ECOBEE_THERMOSTAT_ID || "";
-const ECOBEE_AC_THERMOSTAT_ID = process.env.ECOBEE_AC_THERMOSTAT_ID || "";
-
-const RUNTIME_CACHE_MS = 15 * 60 * 1000;
-const ECOBEE_RUNTIME_MAX_DAYS = 31;
-const runtimeCache = new Map();
 
 module.exports = async (req, res) => {
   if (req.method !== "POST") {
     return res.status(405).json({ success: false, error: "Method not allowed" });
   }
-
   if (!SERVICE_ROLE_KEY) {
     return res.status(500).json({ success: false, error: "Service role key is not configured" });
   }
 
   try {
     const token = bearerToken(req);
-    if (!token) {
-      return res.status(401).json({ success: false, error: "Missing session token" });
-    }
+    if (!token) return res.status(401).json({ success: false, error: "Missing session token" });
 
     const user = await getSupabaseUser(token);
-    const manager = await getAccountMemberByAuthUserId(user.id);
+    const managers = await defaultRest(`account_members?select=id,account_type&auth_user_id=eq.${encodeURIComponent(user.id)}&limit=1`);
+    const manager = managers[0];
     if (!manager || manager.account_type !== "Account Manager") {
       return res.status(403).json({ success: false, error: "Only Account Managers can verify runtime." });
     }
 
-    const systemType = normalizeSystemType(req.body?.systemType);
-    const startAt = String(req.body?.startAt || "").trim();
-    const endAt = String(req.body?.endAt || "").trim();
-
-    if (!startAt || !endAt) {
-      return res.status(400).json({ success: false, error: "startAt and endAt are required." });
+    const entryId = String(req.body?.heaterUseEntryId || "").trim();
+    if (!/^[0-9a-f-]{36}$/i.test(entryId)) {
+      return res.status(400).json({ success: false, error: "Save the record first, then verify its runtime." });
+    }
+    const rows = await defaultRest(`heater_use_entries?select=id,system_type,start_at,end_at,runtime_verification_status&id=eq.${encodeURIComponent(entryId)}&limit=1`);
+    const entry = rows[0];
+    if (!entry) return res.status(404).json({ success: false, error: "Thermostat record not found." });
+    if (!entry.start_at || !entry.end_at) {
+      return res.status(400).json({ success: false, error: "This session is still running. Verify it after it ends." });
     }
 
-    const startDate = new Date(startAt);
-    const endDate = new Date(endAt);
-    if (!Number.isFinite(startDate.getTime()) || !Number.isFinite(endDate.getTime()) || endDate <= startDate) {
-      return res.status(400).json({ success: false, error: "Invalid runtime window." });
-    }
-    if ((endDate.getTime() - startDate.getTime()) > ECOBEE_RUNTIME_MAX_DAYS * 24 * 60 * 60 * 1000) {
-      return res.status(400).json({
-        success: false,
-        error: `Ecobee runtime reports can only cover up to ${ECOBEE_RUNTIME_MAX_DAYS} days at a time. Narrow Start At and End At before verifying.`
-      });
-    }
-
-    const thermostatId = thermostatIdForSystem(systemType);
-    const reportQuery = buildRuntimeQuery(startDate, endDate, systemType);
-    const cacheKey = [thermostatId, reportQuery.startDate, reportQuery.endDate, reportQuery.startInterval, reportQuery.endInterval].join("|");
-    const cached = runtimeCache.get(cacheKey);
-    let report;
-
-    if (cached && Date.now() - cached.cachedAt < RUNTIME_CACHE_MS) {
-      report = cached.report;
-    } else {
-      report = await requestRuntimeReport({ thermostatId, reportQuery });
-      runtimeCache.set(cacheKey, {
-        cachedAt: Date.now(),
-        report
-      });
+    const now = new Date();
+    const measurement = await measureSession(defaultRest, entry, process.env);
+    if (!Number(measurement?.presentIntervals || 0)) {
+      // Nothing stored for this window yet: let the next sync fetch it.
+      if (entry.runtime_verification_status !== "pending") {
+        await defaultRest(`heater_use_entries?id=eq.${encodeURIComponent(entry.id)}`, {
+          method: "PATCH", headers: { Prefer: "return=minimal" },
+          body: JSON.stringify({ runtime_verification_status: "pending", measured_runtime_minutes: null })
+        });
+      }
+      return res.status(202).json({ success: true, queued: true,
+        message: "No Ecobee readings are stored for this session yet. It is queued and will be measured within about 15 minutes." });
     }
 
-    const totals = summarizeRuntimeReport(report, reportQuery.metricColumns);
-    const verifiedRuntimeMinutes = Math.max(0, Math.round((totals.runtimeSeconds / 60) * 100) / 100);
-    const projectedEndAt = new Date(startDate.getTime() + (verifiedRuntimeMinutes * 60000)).toISOString();
+    // Judged as if fully settled: the manager is accepting what Ecobee has now.
+    const decision = decideVerification({ startAt: entry.start_at, endAt: entry.end_at, measurement,
+      now: new Date(new Date(entry.end_at).getTime() + SETTLE_LIMIT_MS) });
+    await defaultRest(`heater_use_entries?id=eq.${encodeURIComponent(entry.id)}`, {
+      method: "PATCH", headers: { Prefer: "return=minimal" },
+      body: JSON.stringify({ ...verificationPatch({ ...decision, status: "manual" }, now, { reviewedByMemberId: manager.id }) })
+    });
 
     return res.status(200).json({
       success: true,
       runtime: {
-        systemType,
-        thermostatId,
-        verifiedRuntimeMinutes,
-        runtimeSeconds: totals.runtimeSeconds,
-        rowsMatched: totals.rowCount,
-        projectedEndAt,
-        fetchedAt: new Date().toISOString(),
-        source: cached ? "cache" : "ecobee"
+        systemType: entry.system_type === "ac" ? "ac" : "heat",
+        verifiedRuntimeMinutes: decision.measuredMinutes,
+        expectedRows: decision.expected,
+        missingRows: decision.missing,
+        fetchedAt: now.toISOString()
       }
     });
   } catch (error) {
     return res.status(error.statusCode || 500).json({ success: false, error: error.message || "Could not verify thermostat runtime." });
   }
 };
-
-function normalizeSystemType(value) {
-  return String(value || "").trim().toLowerCase() === "ac" ? "ac" : "heat";
-}
-
-function thermostatIdForSystem(systemType) {
-  if (systemType === "ac") {
-    const acId = String(ECOBEE_AC_THERMOSTAT_ID || "").trim();
-    if (!acId) throw new Error("AC thermostat ID is not configured.");
-    return acId;
-  }
-
-  const heatId = String(ECOBEE_HEATER_THERMOSTAT_ID || "").trim();
-  if (!heatId) throw new Error("Heat thermostat ID is not configured.");
-  return heatId;
-}
-
-function buildRuntimeQuery(startAt, endAt, systemType = "heat") {
-  const startDateUtc = `${startAt.getUTCFullYear()}-${String(startAt.getUTCMonth() + 1).padStart(2, "0")}-${String(startAt.getUTCDate()).padStart(2, "0")}`;
-  const endDateUtc = `${endAt.getUTCFullYear()}-${String(endAt.getUTCMonth() + 1).padStart(2, "0")}-${String(endAt.getUTCDate()).padStart(2, "0")}`;
-  const startInterval = intervalForDate(startAt);
-  const endInterval = intervalForDate(endAt);
-  const metricColumns = systemType === "ac"
-    ? ["compCool1", "compCool2", "fan"]
-    : ["auxHeat1", "auxHeat2", "auxHeat3", "compHeat1", "compHeat2", "compHeat3", "fan"];
-  return {
-    startDate: startDateUtc,
-    endDate: endDateUtc,
-    startInterval,
-    endInterval,
-    columns: `date,time,${metricColumns.join(",")}`,
-    metricColumns
-  };
-}
-
-function intervalForDate(value) {
-  const hours = value.getUTCHours();
-  const minutes = value.getUTCMinutes();
-  return Math.max(0, Math.min(287, Math.floor(((hours * 60) + minutes) / 5)));
-}
-
-async function requestRuntimeReport({ thermostatId, reportQuery }) {
-  try {
-    return await getEcobeeRuntimeReport({
-      thermostatId,
-      startDate: reportQuery.startDate,
-      startInterval: reportQuery.startInterval,
-      endDate: reportQuery.endDate,
-      endInterval: reportQuery.endInterval,
-      columns: reportQuery.columns
-    });
-  } catch (error) {
-    if (!isEcobeeProcessingError(error)) throw error;
-    throw httpError(
-      422,
-      "Ecobee could not process a runtime report for that historical window. Narrow Start At and End At to the actual heater runtime; if it is an older record, Ecobee may no longer have report data for that date."
-    );
-  }
-}
-
-function isEcobeeProcessingError(error) {
-  const message = String(error?.message || "");
-  return message.includes('"code":3') || message.includes('"code": 3') || message.includes("Processing error");
-}
-
-function summarizeRuntimeReport(report, metricColumns) {
-  const columns = String(report?.columns || "")
-    .split(",")
-    .map((part) => part.trim())
-    .filter(Boolean);
-  const reports = Array.isArray(report?.reportList) ? report.reportList : [];
-  let runtimeSeconds = 0;
-  let rowCount = 0;
-
-  reports.forEach((thermostatReport) => {
-    const rows = Array.isArray(thermostatReport?.rowList) ? thermostatReport.rowList : [];
-    rows.forEach((row) => {
-      const values = String(row || "").split(",");
-      rowCount += 1;
-      let rowBillableSeconds = 0;
-      metricColumns.forEach((columnName) => {
-        const index = columns.indexOf(columnName);
-        if (index < 0) return;
-        const numeric = Number(values[index] || 0);
-        if (Number.isFinite(numeric) && numeric > 0) {
-          rowBillableSeconds = Math.max(rowBillableSeconds, Math.min(300, numeric));
-        }
-      });
-      runtimeSeconds += rowBillableSeconds;
-    });
-  });
-
-  return { runtimeSeconds, rowCount };
-}
 
 function bearerToken(req) {
   const header = req.headers.authorization || req.headers.Authorization || "";
@@ -190,42 +83,8 @@ function bearerToken(req) {
 
 async function getSupabaseUser(token) {
   const response = await fetch(`${SUPABASE_URL}/auth/v1/user`, {
-    headers: {
-      apikey: SERVICE_ROLE_KEY,
-      Authorization: `Bearer ${token}`
-    }
+    headers: { apikey: SERVICE_ROLE_KEY, Authorization: `Bearer ${token}` }
   });
-
-  if (!response.ok) {
-    throw new Error("Invalid session");
-  }
-
+  if (!response.ok) throw Object.assign(new Error("Invalid session"), { statusCode: 401 });
   return response.json();
-}
-
-async function getAccountMemberByAuthUserId(authUserId) {
-  const rows = await supabaseRest(`account_members?select=id,account_type&auth_user_id=eq.${encodeURIComponent(authUserId)}&limit=1`);
-  return rows[0] || null;
-}
-
-async function supabaseRest(path) {
-  const response = await fetch(`${SUPABASE_URL}/rest/v1/${path}`, {
-    headers: {
-      apikey: SERVICE_ROLE_KEY,
-      Authorization: `Bearer ${SERVICE_ROLE_KEY}`
-    }
-  });
-
-  if (!response.ok) {
-    const text = await response.text();
-    throw new Error(`REST request failed: ${response.status} ${text}`);
-  }
-
-  return response.json();
-}
-
-function httpError(statusCode, message) {
-  const error = new Error(message);
-  error.statusCode = statusCode;
-  return error;
 }

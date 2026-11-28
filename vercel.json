@@ -80,6 +80,14 @@
       "schedule": "* * * * *"
     },
     {
+      "path": "/api/sync-thermostat-runtime",
+      "schedule": "7,22,37,52 * * * *"
+    },
+    {
+      "path": "/api/check-heater-anomalies",
+      "schedule": "*/15 * * * *"
+    },
+    {
       "path": "/api/dispatch-scheduled-member-messages",
       "schedule": "0 * * * *"
     },
@@ -93,6 +101,9 @@
       "maxDuration": 60
     },
     "api/monthly-billing.js": {
+      "maxDuration": 60
+    },
+    "api/sync-thermostat-runtime.js": {
       "maxDuration": 60
     }
   }
