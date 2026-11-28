@@ -177,3 +177,23 @@ test("sync is scheduled every 15 minutes and the migration bills measured time",
   assert.match(sql, /interval '14 minutes'/);
   assert.match(sql, /where excluded\.has_data or not t\.has_data/);
 });
+
+test("the repeated 1 AM hour at the end of DST keeps every interval in thermostat-time reports", () => {
+  // 2026-11-01 08:00Z is 1:00 AM PDT; an hour later it is 1:00 AM PST again.
+  const start = "2026-11-01T07:55:00.000Z";
+  const rows = Array.from({ length: 26 }, (_, i) => ({ heat: i }));
+  const parsed = R.parseRuntimeReport(ecobeeReport(start, rows, { local: true }), new Date(start));
+  assert.equal(parsed.length, 26);
+  assert.equal(new Set(parsed.map((r) => r.interval_start)).size, 26);
+  assert.equal(parsed[25].interval_start, "2026-11-01T10:00:00.000Z");
+  assert.equal(parsed[25].heat_seconds, 25);
+});
+
+test("duplicate rows in a report collapse to one, keeping the reading", () => {
+  const start = "2026-11-22T19:00:00.000Z";
+  const report = ecobeeReport(start, [{ heat: 50 }]);
+  report.reportList[0].rowList.push(report.reportList[0].rowList[0].replace(/,50,/, ",,").replace(/(,[^,]*)+$/, (m) => m.replace(/[^,]/g, "")));
+  const parsed = R.parseRuntimeReport(report, new Date(start));
+  assert.equal(parsed.length, 1);
+  assert.equal(parsed[0].heat_seconds, 50);
+});

@@ -140,13 +140,18 @@ function parseRuntimeReport(report, requestStart) {
     const rows = Array.isArray(thermostatReport?.rowList) ? thermostatReport.rowList : [];
     if (!thermostatId || !rows.length) continue;
     const mode = rowClockMode(rows[0], requestStart);
+    let previous = null;
     for (const row of rows) {
       const values = String(row || "").split(",");
       const [date, time] = values;
       const offset = Math.max(0, values.length - columns.length);
       const cells = Object.fromEntries(columns.map((name, i) => [name, values[i + offset]]));
-      const at = rowInstant(date, time, mode);
+      let at = rowInstant(date, time, mode);
       if (!at) continue;
+      // Local-time rows repeat the 1 AM hour when DST ends; rows arrive in
+      // order, so a time that does not move forward is the next interval.
+      if (mode === "local" && previous && at <= previous) at = new Date(previous.getTime() + INTERVAL_MS);
+      previous = at;
       const heat = stageSeconds(cells, HEAT_COLUMNS);
       const cool = stageSeconds(cells, COOL_COLUMNS);
       const fan = stageSeconds(cells, ["fan"]);
@@ -169,7 +174,15 @@ function parseRuntimeReport(report, requestStart) {
       });
     }
   }
-  return intervals;
+  // One row per thermostat interval (a duplicate would abort the whole save);
+  // a reading always wins over a blank.
+  const unique = new Map();
+  for (const interval of intervals) {
+    const key = `${interval.thermostat_id}|${interval.interval_start}`;
+    const existing = unique.get(key);
+    if (!existing || (interval.has_data && !existing.has_data)) unique.set(key, interval);
+  }
+  return [...unique.values()];
 }
 
 function expectedIntervalCount(startAt, endAt) {
