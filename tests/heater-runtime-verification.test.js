@@ -197,3 +197,17 @@ test("duplicate rows in a report collapse to one, keeping the reading", () => {
   assert.equal(parsed.length, 1);
   assert.equal(parsed[0].heat_seconds, 50);
 });
+
+test("only this month and last month are measured; older months stay as billed", () => {
+  const now = new Date("2026-11-28T20:00:00Z");
+  assert.equal(R.measurableSince(now), "2026-10-01");
+  assert.equal(R.measurableSince(new Date("2027-01-01T09:00:00Z")), "2026-12-01");
+  // 2026-12-01 05:00Z is still Nov 30 at the facility.
+  assert.equal(R.measurableSince(new Date("2026-12-01T05:00:00Z")), "2026-10-01");
+  assert.equal(R.isMeasurable({ used_on: "2026-10-31" }, now), true);
+  assert.equal(R.isMeasurable({ used_on: "2026-09-30" }, now), false);
+  assert.equal(R.isMeasurable({ start_at: "2026-11-01T07:30:00Z" }, now), true);
+  const sql = fs.readFileSync(path.join(__dirname, "..", "supabase/migrations/20261128235500_limit_runtime_measurement_window.sql"), "utf8");
+  assert.match(sql, /interval '1 month'/);
+  assert.match(sql, /then 'pending' else 'legacy'/);
+});

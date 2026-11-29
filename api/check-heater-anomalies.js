@@ -3,7 +3,7 @@
 // past its timer, running overnight or for hours with no event, or accruing
 // far more than a normal session.
 const { timerSchedule } = require("./dispatch-thermostat-timers");
-const { facilityInstant } = require("./_thermostat-runtime-report");
+const { facilityInstant, thermostatIds } = require("./_thermostat-runtime-report");
 
 const SUPABASE_URL = String(process.env.SUPABASE_URL || "https://aedvuofiodtsgijcxyqx.supabase.co").replace(/\/+$/, "");
 const SERVICE_ROLE_KEY = String(process.env.SUPABASE_SERVICE_ROLE_KEY || "").trim();
@@ -182,6 +182,33 @@ function findRuntimeDataIssues({ sync = null, sessions = [], now = new Date() } 
   return issues;
 }
 
+const UNEXPLAINED_WINDOW_MS = 3 * HOUR;
+const SESSION_EDGE_MS = 10 * 60 * 1000;
+const UNEXPLAINED_MIN_SECONDS = 10 * 60;
+
+// The heater should only run inside a thermostat session (low-temperature
+// protection must never fire it). Readings within 10 minutes of a session's
+// start or end are ignored: the 5-minute blocks straddle the session edges.
+function findHeatWithoutSession({ intervals = [], sessions = [], now = new Date() } = {}) {
+  const windows = sessions
+    .filter((s) => (s.system_type || "heat") !== "ac" && s.start_at)
+    .map((s) => ({ start: Date.parse(s.start_at) - SESSION_EDGE_MS, end: (s.end_at ? Date.parse(s.end_at) : now.getTime()) + SESSION_EDGE_MS }));
+  const orphans = intervals.filter((i) => Number(i.heat_seconds) > 0).filter((i) => {
+    const start = Date.parse(i.interval_start);
+    return !windows.some((w) => start + 300000 > w.start && start < w.end);
+  });
+  const seconds = orphans.reduce((total, i) => total + Number(i.heat_seconds), 0);
+  if (seconds < UNEXPLAINED_MIN_SECONDS) return [];
+  const fmt = (ms) => new Date(ms).toLocaleTimeString("en-US", { timeZone: FACILITY_TIME_ZONE, hour: "numeric", minute: "2-digit" });
+  const first = Math.min(...orphans.map((i) => Date.parse(i.interval_start)));
+  const last = Math.max(...orphans.map((i) => Date.parse(i.interval_start))) + 300000;
+  const minutes = Math.round(seconds / 60);
+  return [{ kind: "heat_without_session", entryId: null, memberId: null, runtimeHours: seconds / 3600,
+    accruedCents: Math.ceil((seconds / 3600) * RATE_CENTS_PER_HOUR.heat),
+    dedupeKey: `heat_without_session:${localDate(new Date(first))}`,
+    message: `The gym heater ran about ${minutes} min between ${fmt(first)} and ${fmt(last)} with no thermostat session open. Check the Ecobee schedule, holds and low-temperature settings.` }];
+}
+
 async function rest(path, options = {}) {
   const response = await fetch(`${SUPABASE_URL}/rest/v1/${path}`, {
     ...options,
@@ -196,17 +223,23 @@ async function loadInputs(now) {
   const today = localDate(now);
   const yesterday = localDate(new Date(now.getTime() - 24 * HOUR));
   const recent = new Date(now.getTime() - 14 * 24 * HOUR).toISOString();
-  const [openEntries, history, rentals, managers, syncRows, runtimeSessions] = await Promise.all([
+  const unexplainedSince = new Date(now.getTime() - UNEXPLAINED_WINDOW_MS).toISOString();
+  const heatThermostat = thermostatIds().heat;
+  const [openEntries, history, rentals, managers, syncRows, runtimeSessions, heatIntervals, recentSessions] = await Promise.all([
     rest("heater_use_entries?select=id,system_type,start_at,end_at,turn_heater_on,set_a_timer,timer_stop,responsible_member_id,responsible:account_members!responsible_member_id(member_name)&turn_heater_on=eq.On&end_at=is.null&start_at=not.is.null&limit=50"),
     rest(`heater_use_entries?select=system_type,start_at,end_at&end_at=not.is.null&start_at=gte.${encodeURIComponent(since)}&limit=1000`),
     rest(`rental_requests?select=event_name,event_type,event_date,event_start_time,event_end_time,rental_status&rental_status=eq.confirmed&event_date=in.(${yesterday},${today})`),
     rest("account_members?select=id&account_type=eq.Account%20Manager"),
     rest("thermostat_runtime_sync?select=last_success_at,last_error&id=eq.ecobee&limit=1").catch(() => []),
-    rest(`heater_use_entries?select=id,used_on,start_at,end_at,responsible_member_id,runtime_verification_status,runtime_verification_detail&runtime_verification_status=in.(partial,failed)&end_at=gte.${encodeURIComponent(recent)}&limit=200`).catch(() => [])
+    rest(`heater_use_entries?select=id,used_on,start_at,end_at,responsible_member_id,runtime_verification_status,runtime_verification_detail&runtime_verification_status=in.(partial,failed)&end_at=gte.${encodeURIComponent(recent)}&limit=200`).catch(() => []),
+    heatThermostat
+      ? rest(`thermostat_runtime_intervals?select=interval_start,heat_seconds&thermostat_id=eq.${encodeURIComponent(heatThermostat)}&has_data=is.true&heat_seconds=gt.0&interval_start=gte.${encodeURIComponent(unexplainedSince)}&limit=100`).catch(() => [])
+      : Promise.resolve([]),
+    rest(`heater_use_entries?select=system_type,start_at,end_at&start_at=not.is.null&or=(end_at.is.null,end_at.gte.${encodeURIComponent(new Date(now.getTime() - UNEXPLAINED_WINDOW_MS - HOUR).toISOString())})&limit=100`).catch(() => null)
   ]);
   return {
     openEntries: openEntries.map((row) => ({ ...row, member_name: row.responsible?.member_name || "" })),
-    history, rentals, managers, sync: syncRows[0] || null, runtimeSessions
+    history, rentals, managers, sync: syncRows[0] || null, runtimeSessions, heatIntervals, recentSessions
   };
 }
 
@@ -239,7 +272,9 @@ async function checkHeaterAnomalies({ now = new Date(), sendSms } = {}) {
   const inputs = await loadInputs(now);
   const anomalies = [
     ...findHeaterAnomalies({ ...inputs, now }),
-    ...findRuntimeDataIssues({ sync: inputs.sync, sessions: inputs.runtimeSessions, now })
+    ...findRuntimeDataIssues({ sync: inputs.sync, sessions: inputs.runtimeSessions, now }),
+    // If sessions could not be loaded, unexplained heat cannot be judged; skip rather than false-alarm.
+    ...(inputs.recentSessions ? findHeatWithoutSession({ intervals: inputs.heatIntervals, sessions: inputs.recentSessions, now }) : [])
   ];
   const sent = [];
   for (const anomaly of anomalies) {
@@ -266,5 +301,6 @@ async function handler(req, res) {
 module.exports = handler;
 module.exports.findHeaterAnomalies = findHeaterAnomalies;
 module.exports.findRuntimeDataIssues = findRuntimeDataIssues;
+module.exports.findHeatWithoutSession = findHeatWithoutSession;
 module.exports.longRuntimeThresholdHours = longRuntimeThresholdHours;
 module.exports.checkHeaterAnomalies = checkHeaterAnomalies;

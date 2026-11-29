@@ -2,7 +2,7 @@ const assert = require("node:assert/strict");
 const test = require("node:test");
 const fs = require("node:fs");
 const path = require("node:path");
-const { findHeaterAnomalies, findRuntimeDataIssues, longRuntimeThresholdHours } = require("../api/check-heater-anomalies.js");
+const { findHeaterAnomalies, findRuntimeDataIssues, findHeatWithoutSession, longRuntimeThresholdHours } = require("../api/check-heater-anomalies.js");
 const { facilityInstant } = require("../api/_thermostat-runtime-report.js");
 
 const kinds = (list) => list.map((a) => a.kind).sort();
@@ -77,4 +77,21 @@ test("stalled Ecobee sync and unmeasurable sessions raise alerts", () => {
   ];
   // Pending sessions (even ones queued days after they ended) never alert by themselves.
   assert.deepEqual(findRuntimeDataIssues({ sessions, now }).map((i) => i.kind), ["runtime_partial", "runtime_failed"]);
+});
+
+test("heat with no session open alerts once a day; session-edge blocks are ignored", () => {
+  const now = new Date("2026-11-28T20:00:00Z");
+  const at = (iso, heat) => ({ interval_start: iso, heat_seconds: heat });
+  const session = { system_type: "heat", start_at: "2026-11-28T18:06:00Z", end_at: "2026-11-28T18:40:00Z" };
+  // Blocks touching the session edges (18:00, 18:40) are not unexplained.
+  assert.deepEqual(findHeatWithoutSession({ intervals: [at("2026-11-28T18:00:00Z", 200), at("2026-11-28T18:40:00Z", 250)], sessions: [session], now }), []);
+  // A few stray seconds are not worth a text.
+  assert.deepEqual(findHeatWithoutSession({ intervals: [at("2026-11-28T19:30:00Z", 120)], sessions: [session], now }), []);
+  const alert = findHeatWithoutSession({ intervals: [at("2026-11-28T19:20:00Z", 300), at("2026-11-28T19:25:00Z", 300), at("2026-11-28T19:30:00Z", 150)], sessions: [session], now });
+  assert.equal(alert.length, 1);
+  assert.equal(alert[0].kind, "heat_without_session");
+  assert.match(alert[0].message, /about 13 min between 11:20 AM and 11:35 AM/);
+  assert.equal(alert[0].dedupeKey, "heat_without_session:2026-11-28");
+  // An open session covers everything after it started.
+  assert.deepEqual(findHeatWithoutSession({ intervals: [at("2026-11-28T19:20:00Z", 300), at("2026-11-28T19:25:00Z", 300)], sessions: [{ start_at: "2026-11-28T19:00:00Z", end_at: null }], now }), []);
 });

@@ -214,6 +214,21 @@ function decideVerification({ startAt, endAt, measurement, now = new Date() }) {
   return { ...result, status: "verified" };
 }
 
+// First facility date whose sessions may still be measured: the 1st of last
+// month (month-end sessions settle after midnight and are billed next month).
+function measurableSince(now = new Date(), timeZone = FACILITY_TIME_ZONE) {
+  const [year, month] = new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit" })
+    .format(now).split("-").map(Number);
+  const prior = month === 1 ? { year: year - 1, month: 12 } : { year, month: month - 1 };
+  return `${prior.year}-${String(prior.month).padStart(2, "0")}-01`;
+}
+
+function isMeasurable(session, now = new Date()) {
+  const day = String(session?.used_on || "").slice(0, 10)
+    || (session?.start_at ? new Intl.DateTimeFormat("en-CA", { timeZone: FACILITY_TIME_ZONE }).format(new Date(session.start_at)) : "");
+  return Boolean(day) && day >= measurableSince(now);
+}
+
 function isEcobeeProcessingError(error) {
   const message = String(error?.message || "");
   return message.includes('"code":3') || message.includes('"code": 3') || message.includes("Processing error");
@@ -235,5 +250,7 @@ module.exports = {
   parseRuntimeReport,
   expectedIntervalCount,
   decideVerification,
+  measurableSince,
+  isMeasurable,
   isEcobeeProcessingError
 };

@@ -3,7 +3,7 @@
 // report per 15 minutes); a window with no stored readings is queued for the
 // next sync instead. The session's start/end are never changed.
 const { defaultRest, measureSession, verificationPatch } = require("./sync-thermostat-runtime");
-const { decideVerification, SETTLE_LIMIT_MS } = require("./_thermostat-runtime-report");
+const { decideVerification, isMeasurable, SETTLE_LIMIT_MS } = require("./_thermostat-runtime-report");
 
 const SUPABASE_URL = (process.env.SUPABASE_URL || "https://aedvuofiodtsgijcxyqx.supabase.co").replace(/\/+$/, "");
 const SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
@@ -31,7 +31,7 @@ module.exports = async (req, res) => {
     if (!/^[0-9a-f-]{36}$/i.test(entryId)) {
       return res.status(400).json({ success: false, error: "Save the record first, then verify its runtime." });
     }
-    const rows = await defaultRest(`heater_use_entries?select=id,system_type,start_at,end_at,runtime_verification_status&id=eq.${encodeURIComponent(entryId)}&limit=1`);
+    const rows = await defaultRest(`heater_use_entries?select=id,used_on,system_type,start_at,end_at,runtime_verification_status&id=eq.${encodeURIComponent(entryId)}&limit=1`);
     const entry = rows[0];
     if (!entry) return res.status(404).json({ success: false, error: "Thermostat record not found." });
     if (!entry.start_at || !entry.end_at) {
@@ -39,6 +39,10 @@ module.exports = async (req, res) => {
     }
 
     const now = new Date();
+    if (!isMeasurable(entry, now)) {
+      return res.status(409).json({ success: false,
+        error: "Only this month's and last month's sessions can be re-measured. Older sessions keep the charge they were billed." });
+    }
     const measurement = await measureSession(defaultRest, entry, process.env);
     if (!Number(measurement?.presentIntervals || 0)) {
       // Nothing stored for this window yet: let the next sync fetch it.

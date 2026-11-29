@@ -29,8 +29,9 @@ function rpc(rest, name, args) {
   return rest(`rpc/${name}`, { method: "POST", body: JSON.stringify(args) });
 }
 
-async function loadPendingSessions(rest) {
-  return rest("heater_use_entries?select=id,system_type,start_at,end_at&runtime_verification_status=eq.pending&end_at=not.is.null&order=start_at.asc&limit=200");
+async function loadPendingSessions(rest, now) {
+  const since = report.measurableSince(now);
+  return rest(`heater_use_entries?select=id,used_on,system_type,start_at,end_at&runtime_verification_status=eq.pending&end_at=not.is.null&used_on=gte.${since}&order=start_at.asc&limit=200`);
 }
 
 // Pull and store one report. Returns a summary; never throws, so stored data
@@ -127,7 +128,7 @@ async function settleSessions({ rest, now, pending, env, allowFinalGaps }) {
 }
 
 async function syncThermostatRuntime({ rest = defaultRest, fetchReport = getEcobeeRuntimeReport, now = new Date(), env = process.env } = {}) {
-  const pending = await loadPendingSessions(rest);
+  const pending = await loadPendingSessions(rest, now);
   const needingData = await sessionsNeedingData(rest, pending, env);
   const sync = await syncReport({ rest, fetchReport, now, pending: needingData, env });
   const allowFinalGaps = !sync.error || sync.noDataForWindow;
