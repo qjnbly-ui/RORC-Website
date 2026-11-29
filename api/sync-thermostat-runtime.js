@@ -87,6 +87,7 @@ function verificationPatch(decision, now, extra = {}) {
       source: "ecobee_runtime_report",
       expectedIntervals: decision.expected,
       missingRows: decision.missing,
+      readMinutes: decision.readMinutes,
       lastDataAt: decision.lastDataAt,
       ...extra
     }

@@ -42,6 +42,13 @@ module.exports = async function monthlyBilling(req, res) {
     let preview = buildPreview(month, data);
     if (req.method === 'GET') return res.status(200).json({ success: true, ...preview });
     const action = req.body?.action;
+    if (action === 'accept_runtime') {
+      const { acceptHeldRuntimes } = require('./verify-heater-runtime');
+      const accepted = await acceptHeldRuntimes({ ids: preview.runtimeHeldIds, managerId: manager.id });
+      data = await loadData();
+      preview = buildPreview(month, data);
+      return res.status(200).json({ success: true, accepted, ...preview });
+    }
     if (!['prepare', 'send'].includes(action)) throw fail(400, 'Choose prepare or send.');
     const group = preview.accounts.find(a => a.accountId === req.body?.accountId);
     if (!group) throw fail(404, 'No charges found for this account and month.');

@@ -191,11 +191,24 @@ function expectedIntervalCount(startAt, endAt) {
   return Math.max(1, Math.ceil((end - start) / INTERVAL_MS));
 }
 
+// Missing 5-minute readings are filled with the session's own average heating
+// rate per reading, so a few gaps never hold billing. Capped at the session length.
+function estimateRuntimeSeconds({ runtimeSeconds, presentIntervals, expected, sessionSeconds }) {
+  const measured = Math.max(0, Number(runtimeSeconds || 0));
+  const present = Number(presentIntervals || 0);
+  const missing = Math.max(0, expected - present);
+  if (!present || !missing) return measured;
+  return Math.min(sessionSeconds, measured + missing * (measured / present));
+}
+
 // Decides a session's result from stored readings. Returns null to keep waiting.
+//   verified:  Ecobee reported through the session with at most a couple of gaps
+//   estimated: gaps remained after a day, filled from the session's own readings
+//   failed:    no readings at all after a day (thermostat offline) — the only hold
 function decideVerification({ startAt, endAt, measurement, now = new Date() }) {
   const start = new Date(startAt);
   const end = new Date(endAt);
-  if (!(end > start)) return { status: "verified", measuredMinutes: 0, expected: 0, missing: 0 };
+  if (!(end > start)) return { status: "verified", measuredMinutes: 0, readMinutes: 0, expected: 0, missing: 0 };
   const expected = expectedIntervalCount(start, end);
   const present = Number(measurement?.presentIntervals || 0);
   const missing = Math.max(0, expected - present);
@@ -204,12 +217,14 @@ function decideVerification({ startAt, endAt, measurement, now = new Date() }) {
   const reportedPastEnd = Boolean(lastDataAt && lastDataAt >= floorInterval(new Date(end.getTime() - 1)));
   const settled = now - end >= SETTLE_LIMIT_MS;
   const tolerance = Math.max(1, Math.floor(expected * MISSING_TOLERANCE));
-  const measuredMinutes = Math.round((Number(measurement?.runtimeSeconds || 0) / 60) * 100) / 100;
-  const result = { measuredMinutes, expected, missing, lastDataAt: lastDataAt?.toISOString() || null };
+  const readSeconds = Number(measurement?.runtimeSeconds || 0);
+  const totalSeconds = estimateRuntimeSeconds({ runtimeSeconds: readSeconds, presentIntervals: present, expected, sessionSeconds: (end - start) / 1000 });
+  const round = (seconds) => Math.round((seconds / 60) * 100) / 100;
+  const result = { measuredMinutes: round(totalSeconds), readMinutes: round(readSeconds), expected, missing, lastDataAt: lastDataAt?.toISOString() || null };
 
   if (!reportedPastEnd || missing > tolerance) {
     if (!settled) return null;
-    return { ...result, status: present === 0 ? "failed" : "partial" };
+    return { ...result, status: present === 0 ? "failed" : "estimated" };
   }
   return { ...result, status: "verified" };
 }
@@ -221,12 +236,6 @@ function measurableSince(now = new Date(), timeZone = FACILITY_TIME_ZONE) {
     .format(now).split("-").map(Number);
   const prior = month === 1 ? { year: year - 1, month: 12 } : { year, month: month - 1 };
   return `${prior.year}-${String(prior.month).padStart(2, "0")}-01`;
-}
-
-function isMeasurable(session, now = new Date()) {
-  const day = String(session?.used_on || "").slice(0, 10)
-    || (session?.start_at ? new Intl.DateTimeFormat("en-CA", { timeZone: FACILITY_TIME_ZONE }).format(new Date(session.start_at)) : "");
-  return Boolean(day) && day >= measurableSince(now);
 }
 
 function isEcobeeProcessingError(error) {
@@ -251,6 +260,6 @@ module.exports = {
   expectedIntervalCount,
   decideVerification,
   measurableSince,
-  isMeasurable,
+  estimateRuntimeSeconds,
   isEcobeeProcessingError
 };

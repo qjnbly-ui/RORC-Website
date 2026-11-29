@@ -3,7 +3,7 @@
 // report per 15 minutes); a window with no stored readings is queued for the
 // next sync instead. The session's start/end are never changed.
 const { defaultRest, measureSession, verificationPatch } = require("./sync-thermostat-runtime");
-const { decideVerification, isMeasurable, SETTLE_LIMIT_MS } = require("./_thermostat-runtime-report");
+const { decideVerification, SETTLE_LIMIT_MS } = require("./_thermostat-runtime-report");
 
 const SUPABASE_URL = (process.env.SUPABASE_URL || "https://aedvuofiodtsgijcxyqx.supabase.co").replace(/\/+$/, "");
 const SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
@@ -39,9 +39,9 @@ module.exports = async (req, res) => {
     }
 
     const now = new Date();
-    if (!isMeasurable(entry, now)) {
+    if (!(await isMeasurable(entry))) {
       return res.status(409).json({ success: false,
-        error: "Only this month's and last month's sessions can be re-measured. Older sessions keep the charge they were billed." });
+        error: "This session's month has already been invoiced, so it keeps the charge it was billed." });
     }
     const measurement = await measureSession(defaultRest, entry, process.env);
     if (!Number(measurement?.presentIntervals || 0)) {
@@ -78,6 +78,46 @@ module.exports = async (req, res) => {
     return res.status(error.statusCode || 500).json({ success: false, error: error.message || "Could not verify thermostat runtime." });
   }
 };
+
+async function isMeasurable(entry, rest = defaultRest) {
+  const result = await rest("rpc/runtime_measurable", {
+    method: "POST", body: JSON.stringify({ p_used_on: entry.used_on || null, p_start_at: entry.start_at })
+  });
+  return result === true;
+}
+
+// Monthly billing "Accept Ecobee runtime": settle every held session at once
+// with whatever Ecobee has (gaps estimated). A session with no readings at all
+// is billed on its session time; a frozen month only has its hold cleared.
+async function acceptHeldRuntimes({ ids = [], managerId, rest = defaultRest, now = new Date() }) {
+  let accepted = 0;
+  for (const id of ids) {
+    const rows = await rest(`heater_use_entries?select=id,used_on,system_type,start_at,end_at,measured_runtime_minutes,runtime_verification_detail&id=eq.${encodeURIComponent(id)}&limit=1`);
+    const entry = rows[0];
+    if (!entry?.start_at || !entry?.end_at) continue;
+    let patch;
+    if (await isMeasurable(entry, rest)) {
+      const measurement = await measureSession(rest, entry, process.env);
+      const hasReadings = Number(measurement?.presentIntervals || 0) > 0;
+      const decision = decideVerification({ startAt: entry.start_at, endAt: entry.end_at, measurement,
+        now: new Date(new Date(entry.end_at).getTime() + SETTLE_LIMIT_MS) });
+      patch = hasReadings
+        ? verificationPatch({ ...decision, status: "manual" }, now, { reviewedByMemberId: managerId, acceptedFromBilling: true })
+        : { runtime_verification_status: "manual", measured_runtime_minutes: null, runtime_verified_at: now.toISOString(),
+            runtime_verification_detail: { source: "session_time", reason: "No Ecobee readings; accepted from monthly billing", reviewedByMemberId: managerId } };
+    } else {
+      patch = { runtime_verification_status: "manual", runtime_verified_at: now.toISOString(),
+        runtime_verification_detail: { ...(entry.runtime_verification_detail || {}), frozenMonth: true, reviewedByMemberId: managerId } };
+    }
+    await rest(`heater_use_entries?id=eq.${encodeURIComponent(entry.id)}`, {
+      method: "PATCH", headers: { Prefer: "return=minimal" }, body: JSON.stringify(patch)
+    });
+    accepted += 1;
+  }
+  return accepted;
+}
+
+module.exports.acceptHeldRuntimes = acceptHeldRuntimes;
 
 function bearerToken(req) {
   const header = req.headers.authorization || req.headers.Authorization || "";

@@ -52,6 +52,7 @@
         <p class="monthly-billing-note">Rentals use the event date; heater use uses the runtime date. Other charges use their service date when available, otherwise the charge date. Preparing charges does not send invoices.</p>
         <p role="status" aria-live="polite" class="monthly-billing-status">${escape(busy ? message || 'Loading the complete month…' : message)}</p>
         ${preview ? `<div class="monthly-billing-batch"><strong>${chosen.length} selected · ${money(total)} to bill</strong><div class="monthly-billing-actions"><button class="app-admin-btn" data-monthly-prepare ${busy||readOnly||!unprepared?'disabled':''}>${activeAction==='prepare'?'Preparing…':`Prepare monthly charges${unprepared?` (${unprepared})`:''}`}</button><button class="app-admin-btn app-admin-btn-primary" data-monthly-send ${busy||readOnly||!chosen.some(sendable)||unprepared||chosen.some(a=>a.issues.length)?'disabled':''}>Review & send selected invoices</button></div></div>
+        ${preview.runtimeHeldIds?.length?`<div class="billing-reconciliation-alert"><strong>${preview.runtimeHeldIds.length} heater ${preview.runtimeHeldIds.length===1?'charge is':'charges are'} waiting on Ecobee</strong><p>Accept bills them on what Ecobee has now (missing readings are estimated; a session with no readings uses its session time).</p><button class="app-admin-btn" data-monthly-accept-runtime ${busy||readOnly?'disabled':''}>${activeAction==='accept_runtime'?'Accepting…':'Accept Ecobee runtime'}</button></div>`:''}
         ${preview.issues.length?`<div class="billing-reconciliation-alert"><strong>Needs review</strong><ul>${preview.issues.map(i=>`<li>${escape(i)}</li>`).join('')}</ul><button class="app-admin-btn" data-monthly-rentals>Review rentals</button></div>`:''}
         <div class="monthly-billing-list">${preview.accounts.map(a=>`<section class="monthly-billing-account"><header><label><input type="checkbox" data-monthly-select="${escape(a.accountId)}" ${selected.has(a.accountId)?'checked':''} ${busy?'disabled':''}><strong>${escape(a.name)}</strong></label><strong>${money(deliveryTotal(a)+a.unbilledEstimateCents)} to bill</strong></header><p>${escape(a.email || 'Billing email missing')} · ${a.unbilledRentals.length} rentals to prepare · ${a.items.filter(i=>i.status==='invoiced').length} charges already invoiced · ${a.items.filter(i=>i.status==='paid').length} paid</p>
         ${a.issues.length?`<ul class="billing-reconciliation-alert">${a.issues.map(i=>`<li>${escape(i)}</li>`).join('')}</ul>`:''}
@@ -64,6 +65,16 @@
       root.querySelectorAll('[data-monthly-select]').forEach(input=>input.addEventListener('change',()=>{ input.checked?selected.add(input.dataset.monthlySelect):selected.delete(input.dataset.monthlySelect); render(); }));
       root.querySelector('[data-monthly-prepare]')?.addEventListener('click',()=>run('prepare'));
       root.querySelector('[data-monthly-send]')?.addEventListener('click',()=>run('send'));
+      root.querySelector('[data-monthly-accept-runtime]')?.addEventListener('click',acceptRuntime);
+    }
+    async function acceptRuntime() {
+      if (busy || readOnly || !preview?.runtimeHeldIds?.length) return;
+      busy=true; activeAction='accept_runtime'; message='Accepting Ecobee runtime…'; render();
+      try {
+        const result = await request({action:'accept_runtime',month});
+        message=`${result.accepted} heater ${result.accepted===1?'charge':'charges'} accepted.`;
+      } catch (error) { message=error.message; }
+      finally { activeAction=''; await load(); }
     }
     async function run(action) {
       if (busy || readOnly || !preview) return;

@@ -76,16 +76,25 @@ test("a session waits until Ecobee has reported past its end, then settles", () 
   assert.equal(done.measuredMinutes, 30);
 });
 
-test("gaps wait for late uploads for a day, then settle as partial; no data at all fails", () => {
-  const s = { startAt: "2026-11-22T19:00:00Z", endAt: "2026-11-22T20:00:00Z" };
+test("gaps wait a day for late uploads, then are estimated from the session's own readings", () => {
+  const s = { startAt: "2026-11-22T19:00:00Z", endAt: "2026-11-22T20:00:00Z" }; // 12 readings
   const gappy = { runtimeSeconds: 900, presentIntervals: 8, lastDataAt: "2026-11-23T10:00:00Z" };
   assert.equal(R.decideVerification({ ...s, measurement: gappy, now: new Date("2026-11-23T10:00:00Z") }), null);
-  const partial = R.decideVerification({ ...s, measurement: gappy, now: new Date("2026-11-23T20:30:00Z") });
-  assert.equal(partial.status, "partial");
-  assert.equal(partial.missing, 4);
+  const est = R.decideVerification({ ...s, measurement: gappy, now: new Date("2026-11-23T20:30:00Z") });
+  assert.equal(est.status, "estimated");
+  assert.equal(est.missing, 4);
+  assert.equal(est.readMinutes, 15);
+  // 900s over 8 readings = 112.5s each; 4 missing add 450s -> 1350s = 22.5 min.
+  assert.equal(est.measuredMinutes, 22.5);
   const offline = R.decideVerification({ ...s, measurement: { runtimeSeconds: 0, presentIntervals: 0, lastDataAt: null }, now: new Date("2026-11-23T20:30:00Z") });
   assert.equal(offline.status, "failed");
   assert.equal(R.decideVerification({ startAt: s.startAt, endAt: s.startAt, measurement: {}, now: new Date() }).status, "verified");
+});
+
+test("estimates never exceed the time the session was open", () => {
+  assert.equal(R.estimateRuntimeSeconds({ runtimeSeconds: 600, presentIntervals: 2, expected: 12, sessionSeconds: 3600 }), 3600);
+  assert.equal(R.estimateRuntimeSeconds({ runtimeSeconds: 600, presentIntervals: 12, expected: 12, sessionSeconds: 3600 }), 600);
+  assert.equal(R.estimateRuntimeSeconds({ runtimeSeconds: 0, presentIntervals: 0, expected: 12, sessionSeconds: 3600 }), 0);
 });
 
 // In-memory stand-in for the Supabase REST + RPC calls the sync makes.
@@ -157,7 +166,8 @@ test("monthly billing holds unverified heater charges", () => {
   assert.equal(runtimeHold({ runtime_verification_status: "verified" }), "");
   assert.equal(runtimeHold({ runtime_verification_status: "legacy" }), "");
   assert.match(runtimeHold({ runtime_verification_status: "pending", used_on: "2026-11-02" }), /waiting for Ecobee/);
-  assert.match(runtimeHold({ runtime_verification_status: "partial", used_on: "2026-11-02", runtime_verification_detail: { missingRows: 4 } }), /4 gaps/);
+  assert.equal(runtimeHold({ runtime_verification_status: "estimated" }), "");
+  assert.match(runtimeHold({ runtime_verification_status: "failed", used_on: "2026-11-02" }), /no readings/);
   const data = {
     members: [{ id: "m1", account_id: "a1", member_name: "Pat", email_address: "p@example.com", is_billing_owner: true }],
     billing: [{ id: "b1", account_member_id: "m1", heater_use_entry_id: "h1", amount_cents: 1300, reason: "Heater use" }],
@@ -165,6 +175,7 @@ test("monthly billing holds unverified heater charges", () => {
     heaters: [{ id: "h1", used_on: "2026-11-02", start_at: "2026-11-02T18:00:00Z", end_at: "2026-11-02T19:00:00Z", responsible_member_id: "m1", system_type: "heat", runtime_verification_status: "pending" }]
   };
   assert.match(buildPreview("2026-11", data).accounts[0].issues.join(" "), /waiting for Ecobee/);
+  assert.deepEqual(buildPreview("2026-11", data).runtimeHeldIds, ["h1"]);
   data.heaters[0].runtime_verification_status = "verified";
   assert.deepEqual(buildPreview("2026-11", data).accounts[0].issues, []);
 });
@@ -204,10 +215,34 @@ test("only this month and last month are measured; older months stay as billed",
   assert.equal(R.measurableSince(new Date("2027-01-01T09:00:00Z")), "2026-12-01");
   // 2026-12-01 05:00Z is still Nov 30 at the facility.
   assert.equal(R.measurableSince(new Date("2026-12-01T05:00:00Z")), "2026-10-01");
-  assert.equal(R.isMeasurable({ used_on: "2026-10-31" }, now), true);
-  assert.equal(R.isMeasurable({ used_on: "2026-09-30" }, now), false);
-  assert.equal(R.isMeasurable({ start_at: "2026-11-01T07:30:00Z" }, now), true);
   const sql = fs.readFileSync(path.join(__dirname, "..", "supabase/migrations/20261128235500_limit_runtime_measurement_window.sql"), "utf8");
   assert.match(sql, /interval '1 month'/);
   assert.match(sql, /then 'pending' else 'legacy'/);
+});
+
+test("Accept Ecobee runtime settles every held charge in one step", async () => {
+  const { acceptHeldRuntimes } = require("../api/verify-heater-runtime.js");
+  const entries = {
+    gappy: { id: "gappy", used_on: "2026-11-19", system_type: "heat", start_at: "2026-11-19T19:00:00Z", end_at: "2026-11-19T20:00:00Z" },
+    offline: { id: "offline", used_on: "2026-11-20", system_type: "heat", start_at: "2026-11-20T19:00:00Z", end_at: "2026-11-20T20:00:00Z" },
+    frozen: { id: "frozen", used_on: "2026-10-31", system_type: "heat", start_at: "2026-10-31T19:00:00Z", end_at: "2026-10-31T20:00:00Z", measured_runtime_minutes: 42, runtime_verification_detail: { missingRows: 4 } }
+  };
+  const patches = {};
+  let measuring = null;
+  const rest = async (p, options = {}) => {
+    const body = options.body ? JSON.parse(options.body) : null;
+    if (p.startsWith("heater_use_entries?select")) { measuring = entries[decodeURIComponent(p.match(/id=eq\.([^&]+)/)[1])]; return [measuring]; }
+    if (p === "rpc/runtime_measurable") return body.p_used_on >= "2026-11-01";
+    if (p === "rpc/measure_thermostat_runtime") return measuring.id === "gappy" ? { runtimeSeconds: 900, presentIntervals: 8, lastDataAt: "2026-11-28T00:00:00Z" } : { runtimeSeconds: 0, presentIntervals: 0, lastDataAt: "2026-11-28T00:00:00Z" };
+    if (options.method === "PATCH") patches[decodeURIComponent(p.match(/id=eq\.([^&]+)/)[1])] = body;
+    return [];
+  };
+  process.env.ECOBEE_HEATER_THERMOSTAT_ID = "heat-1";
+  const accepted = await acceptHeldRuntimes({ ids: ["gappy", "offline", "frozen"], managerId: "m1", rest, now: new Date("2026-11-29T00:00:00Z") });
+  assert.equal(accepted, 3);
+  assert.equal(patches.gappy.runtime_verification_status, "manual");
+  assert.equal(patches.gappy.measured_runtime_minutes, 22.5);
+  assert.equal(patches.offline.measured_runtime_minutes, null, "no readings bills on session time");
+  assert.equal(patches.frozen.measured_runtime_minutes, undefined, "a frozen month keeps its charge");
+  assert.equal(patches.frozen.runtime_verification_status, "manual");
 });

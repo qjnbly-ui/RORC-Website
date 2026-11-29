@@ -26,14 +26,15 @@ function fingerprint(group) {
     issues: group.issues.slice().sort()
   })).digest('hex');
 }
-// Heater/AC charges are invoiced only on Ecobee-measured time (or a manager's review).
+// Heater/AC charges are invoiced on Ecobee-measured time. Gaps are estimated
+// automatically, so only a session still waiting for Ecobee, or one Ecobee has
+// no readings for at all, is held; "Accept Ecobee runtime" clears those in one step.
 // `undefined` status means the row predates measured billing data being loaded.
 function runtimeHold(heater) {
   const status = heater.runtime_verification_status;
   const label = `${heater.system_type === 'ac' ? 'AC' : 'Heater'} use on ${heater.used_on}`;
-  if (status === undefined || ['verified', 'manual', 'legacy'].includes(status)) return '';
-  if (status === 'partial') return `${label} is missing Ecobee readings (${Number(heater.runtime_verification_detail?.missingRows || 0)} gaps). Review it with Verify Runtime in Thermostat.`;
-  if (status === 'failed') return `Ecobee could not measure ${label.toLowerCase()}. Use Verify Runtime or correct the times in Thermostat.`;
+  if (status === undefined || ['verified', 'estimated', 'partial', 'manual', 'legacy'].includes(status)) return '';
+  if (status === 'failed') return `Ecobee has no readings for ${label.toLowerCase()}. Accept Ecobee runtime to bill it on session time, or correct the times in Thermostat.`;
   return `${label} is waiting for Ecobee runtime verification.`;
 }
 function buildPreview(month, data) {
@@ -44,6 +45,7 @@ function buildPreview(month, data) {
   const attendance = new Map(data.attendance.map(row => [row.id, row]));
   const groups = new Map();
   const issues = [];
+  const runtimeHeldIds = new Set();
   function groupFor(memberId) {
     const member = members.get(memberId);
     if (!member?.account_id) return null;
@@ -66,7 +68,7 @@ function buildPreview(month, data) {
     if (item.rental_request_id && !rental) group.issues.push('A rental charge is missing its source event.');
     if (rental && ['canceled', 'rejected'].includes(rental.rental_status) && status === 'ready') group.issues.push(`Review charge for canceled or rejected event: ${rental.event_name || rental.id}`);
     if (item.heater_use_entry_id && !heater) group.issues.push('A heater charge is missing its runtime record.');
-    if (heater && status === 'ready') { const hold = runtimeHold(heater); if (hold) group.issues.push(hold); }
+    if (heater && status === 'ready') { const hold = runtimeHold(heater); if (hold) { group.issues.push(hold); runtimeHeldIds.add(heater.id); } }
     if (status === 'ready' && !Number.isSafeInteger(Number(item.amount_cents))) group.issues.push('A charge has an invalid amount.');
   }
   for (const rental of data.rentals) {
@@ -105,6 +107,6 @@ function buildPreview(month, data) {
     group.fingerprint = fingerprint(group);
     return group;
   }).sort((a,b) => a.name.localeCompare(b.name));
-  return { month, accounts, issues };
+  return { month, accounts, issues, runtimeHeldIds: [...runtimeHeldIds] };
 }
 module.exports = { previousMonth, validMonth, dateKey, buildPreview, fail, paid, active, runtimeHold };

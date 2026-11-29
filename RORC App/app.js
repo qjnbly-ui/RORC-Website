@@ -7077,9 +7077,9 @@ function describeRuntimeVerification(record) {
   const missing = Number(record?.runtimeVerificationDetail?.missingRows || 0);
   if (!record?.endAt) return "Ecobee runtime: measured after the session ends.";
   if (status === "legacy") return "Ecobee runtime: not measured (billed on session time before measured billing).";
-  if (status === "failed") return "Ecobee runtime: Ecobee had no report for this window. Billing is held; use Verify Runtime or edit the times.";
+  if (status === "failed") return "Ecobee runtime: Ecobee has no readings for this session. Accept it in Monthly invoices (bills session time) or edit the times.";
   if (!status || status === "pending") return "Ecobee runtime: waiting for Ecobee readings past the session end (synced every 15 minutes). Billing is held until then.";
-  const label = status === "manual" ? "reviewed" : status === "partial" ? "readings missing, review needed" : "verified";
+  const label = status === "manual" ? "reviewed" : status === "estimated" || status === "partial" ? "missing readings estimated" : "verified";
   return `Ecobee runtime: ${formatMeasuredRuntime(measured)} measured (${label}${missing ? `, ${missing} readings missing` : ""}).`;
 }
 
