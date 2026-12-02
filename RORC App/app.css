@@ -10222,3 +10222,39 @@ textarea:focus-visible,
   min-width: 0;
   resize: none;
 }
+
+/* Account Manager login tools on member Details */
+.member-login-card { margin-top: 16px; }
+.member-login-note { color: var(--muted); margin: 0 0 12px; }
+.member-login-warning {
+  border: 1px solid var(--accent);
+  border-radius: 8px;
+  background: rgba(239, 59, 54, 0.12);
+  color: var(--text);
+  margin: 16px 0 0;
+  padding: 12px 14px;
+  overflow-wrap: anywhere;
+}
+.member-login-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 16px; }
+.member-login-actions button {
+  appearance: none;
+  background: #161616;
+  border: 1px solid #4c4c4c;
+  border-radius: 999px;
+  color: var(--text);
+  cursor: pointer;
+  font-size: 0.82rem;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  min-height: 40px;
+  padding: 0 14px;
+  text-transform: uppercase;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.member-login-actions .member-login-primary { background: var(--accent); border-color: var(--accent); }
+.member-login-actions button:disabled { cursor: progress; opacity: 0.6; }
+.member-login-actions button:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.member-login-result { margin: 12px 0 0; min-height: 1.2em; color: var(--muted); overflow-wrap: anywhere; }
+.member-login-result.is-success { color: #4ade80; }
+.member-login-result.is-error { color: var(--focus); }

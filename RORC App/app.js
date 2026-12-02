@@ -17029,7 +17029,129 @@ function renderOverviewPanel(member, account) {
       <h3>Member</h3>
       ${renderDefinitionGrid(memberDetails)}
     </div>
+    ${canUseAccountAdminTools() ? `
+    <div class="detail-card member-login-card" data-member-login-card data-member-id="${escapeAttribute(member.id)}">
+      <h3>Login</h3>
+      <div data-member-login-body><p class="member-login-note">Checking login…</p></div>
+    </div>` : ""}
   `;
+}
+
+// Member profiles and their sign-in logins are stored separately, so an
+// Account Manager needs to see the login behind a profile and repair it.
+async function memberLoginAdminRequest(memberId, action, extra = {}) {
+  const token = currentAuthSession?.access_token || "";
+  if (!token) throw new Error("Sign in again to manage member logins.");
+  const response = await appApiFetch("/api/member-login-admin", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ action, memberId, ...extra })
+  });
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok || body.success === false) {
+    throw new Error(body.error || `Login request failed (${response.status}).`);
+  }
+  return body;
+}
+
+async function syncLoginEmailAfterAdminEdit(member, nextEmail) {
+  const previous = String(member.emailAddress || "").trim().toLowerCase();
+  const next = String(nextEmail || "").trim().toLowerCase();
+  if (!next || next === previous) return;
+  try {
+    // Only follows the profile when the login used the old profile email, so a
+    // login deliberately kept on a different address is left alone.
+    await memberLoginAdminRequest(member.id, "syncEmail", { onlyIfLoginEmail: previous });
+  } catch (error) {
+    window.setTimeout(() => showAppNotice(
+      `${member.memberName}'s profile was saved, but their login email could not be updated: ${error.message} Use the Login section on their Overview to fix it.`,
+      "Login email not updated"
+    ), 250);
+  }
+}
+
+function loadMemberLoginCard() {
+  const card = document.querySelector("[data-member-login-card]");
+  if (!card || card.dataset.loginState) return;
+  card.dataset.loginState = "loading";
+  const memberId = card.dataset.memberId;
+  memberLoginAdminRequest(memberId, "status")
+    .then((body) => renderMemberLoginCardBody(card, body.login))
+    .catch((error) => {
+      card.dataset.loginState = "error";
+      const target = card.querySelector("[data-member-login-body]");
+      if (target) target.innerHTML = `<p class="member-login-note">${escapeHtml(error.message || "Could not load login details.")}</p>`;
+    });
+}
+
+function renderMemberLoginCardBody(card, login, resultMessage = "", resultTone = "") {
+  const target = card.querySelector("[data-member-login-body]");
+  if (!target) return;
+  card.dataset.loginState = "ready";
+  const memberEmail = String(login?.memberEmail || "");
+  let html = "";
+
+  if (!login?.exists) {
+    html = `
+      <p class="member-login-note">${login?.missingLinkedUser
+        ? "This member was linked to a login that no longer exists, so they cannot sign in."
+        : "This member has no login, so they cannot sign in to the website or app."}</p>
+      ${memberEmail
+        ? `<div class="member-login-actions">
+            <button type="button" data-member-login-action="createLogin">Create login &amp; send invite</button>
+          </div>`
+        : `<p class="member-login-note">Add an email address with Edit before creating a login.</p>`}
+    `;
+  } else {
+    html = `
+      ${renderDefinitionGrid([
+        ["Login Email", login.loginEmail],
+        ["Last Login", login.lastSignInAt ? formatShortDateTime(login.lastSignInAt) : "Never"],
+        ["Email Verified", login.confirmed ? "Yes" : (login.invitedAt ? "Invite not accepted yet" : "No")]
+      ])}
+      ${!login.emailMatches && memberEmail ? `
+        <p class="member-login-warning">The login email doesn't match the member's email (${escapeHtml(memberEmail)}). They must sign in with ${escapeHtml(login.loginEmail)}, and reset emails go there.</p>
+      ` : ""}
+      <div class="member-login-actions">
+        <button type="button" data-member-login-action="sendReset">Send password reset</button>
+        <button type="button" data-member-login-action="sendLoginLink">Send login link</button>
+        ${!login.emailMatches && memberEmail ? `<button type="button" class="member-login-primary" data-member-login-action="syncEmail">Fix login email</button>` : ""}
+      </div>
+    `;
+  }
+
+  target.innerHTML = `${html}<p class="member-login-result ${resultTone ? `is-${resultTone}` : ""}" data-member-login-result role="status">${escapeHtml(resultMessage)}</p>`;
+  target.querySelectorAll("[data-member-login-action]").forEach((button) => {
+    button.addEventListener("click", () => runMemberLoginAction(card, login, button));
+  });
+}
+
+async function runMemberLoginAction(card, login, button) {
+  const action = button.dataset.memberLoginAction;
+  const memberId = card.dataset.memberId;
+  const member = findMember(memberId);
+  const name = member?.memberName || "this member";
+  const confirmations = {
+    createLogin: `Create a login for ${name} and email an invitation to ${login?.memberEmail}?`,
+    syncEmail: `Change ${name}'s login email from ${login?.loginEmail} to ${login?.memberEmail}? Their password stays the same, but they will sign in with the new email.`,
+    sendReset: `Email a password reset link to ${login?.loginEmail}?`,
+    sendLoginLink: `Email a one-time login link to ${login?.loginEmail}?`
+  };
+  if (confirmations[action] && !window.confirm(confirmations[action])) return;
+
+  const result = card.querySelector("[data-member-login-result]");
+  card.querySelectorAll("[data-member-login-action]").forEach((item) => { item.disabled = true; });
+  if (result) {
+    result.className = "member-login-result";
+    result.textContent = "Working…";
+  }
+
+  try {
+    const body = await memberLoginAdminRequest(memberId, action);
+    renderMemberLoginCardBody(card, body.login || login, body.message || "Done.", "success");
+  } catch (error) {
+    renderMemberLoginCardBody(card, login, error.message || "Something went wrong.", "error");
+  }
 }
 
 function renderMyAccountOverviewPanel(member, account) {
@@ -17648,6 +17770,10 @@ async function updateMemberContact(member, updates) {
         };
       }
     }
+  }
+
+  if (canUseAdminTools && member.id !== appUserSession.memberId) {
+    await syncLoginEmailAfterAdminEdit(member, updates.emailAddress);
   }
 
   if (selectedAccountIsPrimary && member.id === appUserSession.memberId) {
@@ -18273,6 +18399,7 @@ function bindAccountDetailActions() {
   });
 
   bindDetailLogOpenActions();
+  loadMemberLoginCard();
 
   document.querySelectorAll(".detail-tab").forEach((button) => {
     button.addEventListener("click", async () => {
