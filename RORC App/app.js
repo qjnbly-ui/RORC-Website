@@ -17585,7 +17585,7 @@ async function openMembershipSettings(member) {
     <p>Member announcement emails: <strong data-email-status></strong></p>
     <button class="member-edit-cancel" data-email type="button"></button>
     ${canCancel ? '<button class="member-edit-delete-user" data-cancel-gym type="button">Cancel Open Gym subscription</button>' : ''}
-    <p role="status" data-result></p>
+    <p role="status" data-result>${billing.data?.stripe_status === "canceled" ? "The linked subscription is canceled." : ""}</p>
     <footer><button class="member-edit-cancel" data-close type="button">Done</button></footer>`;
   document.body.appendChild(dialog);
   const email = dialog.querySelector("[data-email]");
@@ -17609,7 +17609,12 @@ async function openMembershipSettings(member) {
   };
   const cancel = dialog.querySelector("[data-cancel-gym]");
   if (cancel) cancel.onclick = async () => {
-    if (!window.confirm(`Cancel the Open Gym subscription now for account ${displayAccountNumberForMember(member)} (${member.memberName})? This stops future renewals for the account.`)) return;
+    if (cancel.dataset.confirming !== "yes") {
+      cancel.dataset.confirming = "yes";
+      cancel.textContent = "Confirm cancellation";
+      status.textContent = `Cancel Open Gym now for account ${displayAccountNumberForMember(member)} (${member.memberName})? Future renewals will stop. Choose Done to leave without canceling.`;
+      return;
+    }
     cancel.disabled = true;
     try {
       const response = await accountScopedFetch("/api/sync-stripe-membership", {
