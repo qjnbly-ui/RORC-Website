@@ -55,12 +55,16 @@ async function dispatchScheduledMessage(job) {
     const optedOutPhones = sendText ? await optedOutPhoneSet(selectedPhones) : new Set();
     const uniquePhones = selectedPhones.filter((phone) => !optedOutPhones.has(phone));
     const skippedOptOutCount = members.filter((member) => optedOutPhones.has(normalizePhone(member.phone_number))).length;
-    const emailRecipients = collectEmailRecipients(members);
+    const emailMembers = members.filter((member) => member.announcement_email_enabled !== false);
+    const emailRecipients = collectEmailRecipients(emailMembers);
 
     let sentTextCount = 0;
     let sentEmailCount = 0;
     let sentInAppCount = 0;
     const errors = [];
+    if (sendEmail && emailMembers.length < members.length) {
+      errors.push(`Skipped ${members.length - emailMembers.length} unsubscribed email recipient(s).`);
+    }
     if (skippedOptOutCount) {
       errors.push(`Skipped ${skippedOptOutCount} opted-out ${skippedOptOutCount === 1 ? "member" : "members"} from text delivery.`);
     }
@@ -146,7 +150,8 @@ async function dispatchScheduledMessage(job) {
       && skippedOptOutCount > 0
       && !sendEmail
       && !sendInApp;
-    const status = delivered > 0 || fullySkippedByTextPreference || !errors.length ? "sent" : "failed";
+    const emailOnlySkipped = sendEmail && !sendText && !sendInApp && members.length > 0 && !emailMembers.length;
+    const status = delivered > 0 || emailOnlySkipped || fullySkippedByTextPreference || !errors.length ? "sent" : "failed";
     await updateScheduledJob(jobId, {
       status,
       sent_at: status === "sent" ? new Date().toISOString() : null,
@@ -209,7 +214,7 @@ async function loadMembers(memberIds) {
     .join(",");
   if (!idList) return [];
 
-  return supabaseRest(`account_members?select=id,member_name,phone_number,email_address&id=in.(${idList})`);
+  return supabaseRest(`account_members?select=id,member_name,phone_number,email_address,announcement_email_enabled&id=in.(${idList})`);
 }
 
 function collectEmailRecipients(members) {

@@ -16932,6 +16932,7 @@ function renderAccountDetail(memberId) {
           <button data-detail-action="email" data-member-id="${escapeAttribute(member.id)}" type="button">Email</button>
           ${isAccountManager(appUserSession) ? `<button data-detail-action="saveContact" data-member-id="${escapeAttribute(member.id)}" type="button">Save Contact</button>` : ""}
           ` : ""}
+          ${canUseAccountAdminTools() ? `<button data-detail-action="membershipSettings" data-member-id="${escapeAttribute(member.id)}" type="button">Membership settings</button>` : ""}
           ${canManageBilling ? `<button data-detail-action="billing" data-member-id="${escapeAttribute(member.id)}" type="button">Manage Billing</button>` : ""}
           ${canEditDetails ? `<button class="edit-chip" data-detail-action="edit" data-member-id="${escapeAttribute(member.id)}" type="button">${isMyAccount ? "Edit profile" : "Edit"}</button>` : ""}
         </div>
@@ -17563,6 +17564,68 @@ async function syncStripeMembershipForProfile(profile) {
     console.warn("Stripe membership sync failed.", error);
     return false;
   }
+}
+
+async function openMembershipSettings(member) {
+  if (!canUseAccountAdminTools()) return;
+  const client = await createSupabaseClient();
+  const [profile, billing] = await Promise.all([
+    client.from("account_members").select("announcement_email_enabled,account_type").eq("id", member.id).single(),
+    client.from("account_billing").select("stripe_subscription_id,stripe_status").eq("account_id", member.accountId).maybeSingle()
+  ]);
+  if (profile.error || billing.error) throw (profile.error || billing.error);
+  let emailEnabled = profile.data.announcement_email_enabled;
+  const subscriptionId = billing.data?.stripe_subscription_id;
+  const canCancel = subscriptionId && billing.data.stripe_status !== "canceled" && profile.data.account_type === "Open Gym Only";
+  const dialog = document.createElement("dialog");
+  dialog.className = "member-edit-dialog";
+  dialog.setAttribute("aria-label", "Membership settings");
+  dialog.innerHTML = `
+    <header><p class="eyebrow">Membership settings</p><h2>${escapeHtml(member.memberName)}</h2></header>
+    <p>Member announcement emails: <strong data-email-status></strong></p>
+    <button class="member-edit-cancel" data-email type="button"></button>
+    ${canCancel ? '<button class="member-edit-delete-user" data-cancel-gym type="button">Cancel Open Gym subscription</button>' : ''}
+    <p role="status" data-result></p>
+    <footer><button class="member-edit-cancel" data-close type="button">Done</button></footer>`;
+  document.body.appendChild(dialog);
+  const email = dialog.querySelector("[data-email]");
+  const status = dialog.querySelector("[data-result]");
+  function renderPreference() {
+    dialog.querySelector("[data-email-status]").textContent = emailEnabled ? "Subscribed" : "Unsubscribed";
+    email.textContent = emailEnabled ? "Unsubscribe from emails" : "Resubscribe to emails";
+  }
+  renderPreference();
+  email.onclick = async () => {
+    email.disabled = true;
+    try {
+      const { data, error } = await client.from("account_members").update({ announcement_email_enabled: !emailEnabled })
+        .eq("id", member.id).select("announcement_email_enabled").single();
+      if (error) throw error;
+      emailEnabled = data.announcement_email_enabled;
+      renderPreference();
+      status.textContent = "Email preference saved.";
+    } catch (error) { status.textContent = error.message; }
+    finally { email.disabled = false; }
+  };
+  const cancel = dialog.querySelector("[data-cancel-gym]");
+  if (cancel) cancel.onclick = async () => {
+    if (!window.confirm(`Cancel the Open Gym subscription now for account ${displayAccountNumberForMember(member)} (${member.memberName})? This stops future renewals for the account.`)) return;
+    cancel.disabled = true;
+    try {
+      const response = await accountScopedFetch("/api/sync-stripe-membership", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${currentAuthSession.access_token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ accountId: member.accountId, subscriptionId, action: "cancelOpenGym" })
+      });
+      const payload = await response.json();
+      if (!response.ok || !payload.success) throw new Error(payload.error || "Could not cancel Open Gym.");
+      cancel.hidden = true;
+      status.textContent = "Open Gym subscription canceled.";
+    } catch (error) { status.textContent = error.message; cancel.disabled = false; }
+  };
+  dialog.querySelector("[data-close]").onclick = () => dialog.close();
+  dialog.addEventListener("close", () => dialog.remove(), { once: true });
+  dialog.showModal();
 }
 
 async function openBillingPortalForMember(member, triggerButton) {
@@ -18340,6 +18403,11 @@ function handleDetailQuickAction(button) {
       console.error("Could not save member contact.", error);
       showDetailActionMessage("Could not open this contact. Please try again.");
     });
+    return;
+  }
+
+  if (action === "membershipSettings") {
+    openMembershipSettings(member).catch(error => showDetailActionMessage(error.message));
     return;
   }
 

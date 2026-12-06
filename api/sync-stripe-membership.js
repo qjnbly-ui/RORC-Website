@@ -38,7 +38,26 @@ module.exports = async (req, res) => {
     }
 
     const billing = await getAccountBilling(targetAccountId);
-    const subscription = await resolveSubscription(billing);
+    const cancelOpenGym = req.body?.action === "cancelOpenGym";
+    if (cancelOpenGym && actor.account_type !== "Account Manager") {
+      return res.status(403).json({ success: false, error: "Only account managers can cancel Open Gym." });
+    }
+    if (cancelOpenGym && (!requestedAccountId || !billing?.stripe_subscription_id ||
+        req.body.subscriptionId !== billing.stripe_subscription_id)) {
+      return res.status(409).json({ success: false, error: "The linked subscription changed. Reopen membership settings." });
+    }
+    let subscription = await resolveSubscription(billing);
+    if (cancelOpenGym) {
+      const items = subscription?.items?.data || [];
+      if (!billing.stripe_customer_id || subscription?.customer !== billing.stripe_customer_id ||
+          !process.env.STRIPE_PRICE_OPEN_GYM_MONTHLY || subscription.items.has_more || items.length !== 1 ||
+          items[0].price?.id !== process.env.STRIPE_PRICE_OPEN_GYM_MONTHLY) {
+        return res.status(409).json({ success: false, error: "This account does not have a standalone Open Gym subscription at the configured price." });
+      }
+      if (subscription.status !== "canceled") {
+        subscription = await stripe.subscriptions.cancel(subscription.id, { invoice_now: false, prorate: false });
+      }
+    }
 
     if (!subscription) {
       return res.status(404).json({ success: false, error: "No Stripe subscription found for this account." });

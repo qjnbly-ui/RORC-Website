@@ -149,12 +149,20 @@ module.exports = async (req, res) => {
     }
 
     const uniquePhones = eligibleTextPhones;
-    const emailRecipients = collectEmailRecipients(members);
+    const emailMembers = members.filter((member) => member.announcement_email_enabled !== false);
+    const emailRecipients = collectEmailRecipients(emailMembers);
+
+    if (sendEmail && !sendText && !sendInApp && !emailMembers.length) {
+      return res.status(409).json({ success: false, error: "All selected members are unsubscribed from announcement emails." });
+    }
 
     let sentTextCount = 0;
     let sentEmailCount = 0;
     let sentInAppCount = 0;
     const errors = [];
+    if (sendEmail && emailMembers.length < members.length) {
+      errors.push(`Skipped ${members.length - emailMembers.length} unsubscribed email recipient(s).`);
+    }
     if (skippedOptOutCount) {
       errors.push(`Skipped ${skippedOptOutCount} opted-out ${skippedOptOutCount === 1 ? "member" : "members"} from text delivery.`);
     }
@@ -349,7 +357,7 @@ async function loadMembers(memberIds) {
     .join(",");
   if (!idList) return [];
 
-  const rows = await supabaseRest(`account_members?select=id,member_name,phone_number,email_address,account_type&id=in.(${idList})`);
+  const rows = await supabaseRest(`account_members?select=id,member_name,phone_number,email_address,announcement_email_enabled,account_type&id=in.(${idList})`);
   return (rows || []).filter((member) => String(member.account_type || "").trim() !== "Rental Account");
 }
 
